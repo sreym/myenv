@@ -55,4 +55,4 @@ fc-cache -fv
 sudo apt install bat
 
 # Install tmux
-ln -s "$PWD/tmux.conf" "$(realpath ~/.tmux.conf)"
+ln -s "$PWD/tmux.conf" "$HOME/.tmux.conf"

@@ -1,0 +1,16 @@
+# Claude working session (everything runs inside the Hola VM):
+#   left        : ssh shell on the VM running claude in ~/Projects
+#   top-right   : tmux session *on the VM* with a shell in ~/Projects (claude can drive it)
+#   bottom-right: plain ssh shell on the VM, cd'd to ~/Projects
+new_tab bsdk
+layout splits
+
+# tab bar color for this tab (orange); --type=background does not inherit
+# KITTY_LISTEN_ON, so the socket is derived from $PPID (the kitty process)
+launch --type=background sh -c 'for i in 1 2 3; do kitten @ --to unix:$HOME/.local/run/kitty/S.kitty-$PPID set-tab-color --match title:^bsdk$ active_fg=#1a1b26 active_bg=#e0af68 inactive_fg=#e0af68 inactive_bg=#2e2820 && break; sleep 0.5; done'
+
+launch --title bsdk_claude --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/tasks && nave use 24.19.0 claude --resume bsdk ; exec zsh -l' ; exec zsh -i"
+
+launch --title bsdk_tmux --location=vsplit --bias 60 --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/Projects && tmux new-session -A -s vm_hola_bsdk ; exec zsh -l' ; exec zsh -i"
+
+launch --title bsdk_ssh --location=hsplit --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/Projects && exec zsh -l' ; exec zsh -i"

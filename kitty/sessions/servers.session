@@ -1,0 +1,16 @@
+# Claude working session (everything runs inside the Hola VM):
+#   left        : ssh shell on the VM running claude in ~/zon1
+#   top-right   : tmux session *on the VM* with a shell in ~/zon1 (claude can drive it)
+#   bottom-right: plain ssh shell on the VM, cd'd to ~/zon1
+new_tab servers
+layout splits
+
+# tab bar color for this tab (blue); --type=background does not inherit
+# KITTY_LISTEN_ON, so the socket is derived from $PPID (the kitty process)
+launch --type=background sh -c 'for i in 1 2 3; do kitten @ --to unix:$HOME/.local/run/kitty/S.kitty-$PPID set-tab-color --match title:^servers$ active_fg=#1a1b26 active_bg=#7aa2f7 inactive_fg=#7aa2f7 inactive_bg=#232b3d && break; sleep 0.5; done'
+
+launch --title servers_claude --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/tasks && nave use 24.19.0 claude --resume hola_servers ; exec zsh -l' ; exec zsh -i"
+
+launch --title servers_tmux --location=vsplit --bias 60 --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/zon1 && tmux new-session -A -s vm_hola_servers ; exec zsh -l' ; exec zsh -i"
+
+launch --title servers_ssh --location=hsplit --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/zon1 && exec zsh -l' ; exec zsh -i"

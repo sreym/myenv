@@ -1,0 +1,16 @@
+# Claude working session (everything runs inside the Hola VM):
+#   left        : ssh shell on the VM running claude in the tofu dir
+#   top-right   : tmux session *on the VM* in the tofu dir (claude can drive it)
+#   bottom-right: plain ssh shell on the VM, cd'd to the same tofu dir
+new_tab tofu
+layout splits
+
+# tab bar color for this tab (purple); --type=background does not inherit
+# KITTY_LISTEN_ON, so the socket is derived from $PPID (the kitty process)
+launch --type=background sh -c 'for i in 1 2 3; do kitten @ --to unix:$HOME/.local/run/kitty/S.kitty-$PPID set-tab-color --match title:^tofu$ active_fg=#1a1b26 active_bg=#bb9af7 inactive_fg=#bb9af7 inactive_bg=#2a2438 && break; sleep 0.5; done'
+
+launch --title tofu_claude --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/tasks && nave use 24.19.0 claude --resume tofu ; exec zsh -l' ; exec zsh -i"
+
+launch --title tofu_tmux --location=vsplit --bias 60 --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/zon1/pkg/system/terraform/aws/prod && tmux new-session -A -s vm_hola_tofu ; exec zsh -l' ; exec zsh -i"
+
+launch --title tofu_ssh --location=hsplit --cwd=~ zsh -ic "ssh -t sergeir@10.211.55.7 'cd ~/zon1/pkg/system/terraform/aws/prod && exec zsh -l' ; exec zsh -i"

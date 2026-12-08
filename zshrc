@@ -46,3 +46,8 @@ fi
 unset _myenv_dir _myenv_stamp
 
 alias bat="batcat"
+
+mouse_clear() {
+  printf '\e[?1000l\e[?1049l'
+}
+

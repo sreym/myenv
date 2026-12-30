@@ -165,9 +165,34 @@ end
 
 -- New tab: base revision (read-only, left) vs the working file (right),
 -- in diff mode. q in the left window closes the tab.
+-- editor window to show the working file in: the current one, else (e.g.
+-- called from neo-tree) the previous one, else the first non-sidebar one
+local function editor_win()
+  local function ok(win)
+    return win ~= 0 and vim.api.nvim_win_is_valid(win)
+      and vim.api.nvim_win_get_config(win).relative == ''
+      and vim.bo[vim.api.nvim_win_get_buf(win)].filetype ~= 'neo-tree'
+  end
+  local cur = vim.api.nvim_get_current_win()
+  if ok(cur) then return cur end
+  local prev = vim.fn.win_getid(vim.fn.winnr('#'))
+  if ok(prev) then return prev end
+  return vim.iter(vim.api.nvim_tabpage_list_wins(0)):find(ok)
+end
+
+-- In the current tab: the working file in the editor window, the base
+-- revision (read-only) in a split to its left, both in diff mode.
 local function show_diff(path, lines, label)
-  vim.cmd('tabnew ' .. vim.fn.fnameescape(path))
-  local live_win = vim.api.nvim_get_current_win()
+  local live_win = editor_win()
+  if live_win then
+    vim.api.nvim_set_current_win(live_win)
+  else
+    vim.cmd('botright vnew') -- only sidebars in this tab
+    live_win = vim.api.nvim_get_current_win()
+  end
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(0)) ~= path then
+    vim.cmd('edit ' .. vim.fn.fnameescape(path))
+  end
   vim.cmd('leftabove vnew')
   local base_win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_get_current_buf()
@@ -180,7 +205,6 @@ local function show_diff(path, lines, label)
   vim.bo[buf].readonly = true
   vim.api.nvim_win_call(base_win, function() vim.cmd('diffthis') end)
   vim.api.nvim_win_call(live_win, function() vim.cmd('diffthis') end)
-  vim.keymap.set('n', 'q', '<cmd>tabclose<cr>', { buffer = buf, silent = true })
   -- closing only the base side leaves the working file out of diff mode
   vim.api.nvim_create_autocmd('WinClosed', {
     pattern = tostring(base_win),
@@ -194,33 +218,98 @@ local function show_diff(path, lines, label)
   vim.api.nvim_set_current_win(live_win)
 end
 
--- Diff a file against the CVS revision it was checked out from.
-function M.diff(path)
-  path = norm(path)
+-- base revision contents, by "path@rev" (a revision never changes)
+local base_cache = {}
+
+-- Lines of the CVS revision path was checked out from: cb(lines, label)
+-- or cb(nil, label, err). No base revision (unknown, or added but not
+-- committed) gives empty lines. Fetched from the server once per revision.
+local function fetch_base(path, notify, cb)
   local dir, name = vim.fs.dirname(path), vim.fs.basename(path)
-  if not is_cvs_dir(dir) then
-    vim.notify('[cvs-status] not in a CVS directory: ' .. path,
-      vim.log.levels.WARN)
-    return
-  end
   local rev = (entry_rev(path) or ''):gsub('^%-', '')
   if rev == '' or rev == '0' then
-    -- unknown to CVS or added but not committed: no base revision
-    return show_diff(path, {}, rev == '0' and 'added' or 'unknown')
+    return cb({}, rev == '0' and 'added' or 'unknown')
   end
-  vim.notify('[cvs-status] fetching ' .. name .. ' ' .. rev .. '…',
-    vim.log.levels.INFO)
+  local key = path .. '@' .. rev
+  if base_cache[key] then return cb(base_cache[key], rev) end
+  if notify then
+    vim.notify('[cvs-status] fetching ' .. name .. ' ' .. rev .. '…',
+      vim.log.levels.INFO)
+  end
   vim.system({ 'cvs', '-Q', 'update', '-p', '-r', rev, name },
     { cwd = dir, text = true },
     vim.schedule_wrap(function(res)
       if res.code ~= 0 then
-        vim.notify('[cvs-status] cvs update -p -r ' .. rev .. ' failed: '
-          .. vim.trim(res.stderr or ''), vim.log.levels.ERROR)
-        return
+        return cb(nil, rev, 'cvs update -p -r ' .. rev .. ' failed: '
+          .. vim.trim(res.stderr or ''))
       end
       local text = (res.stdout or ''):gsub('\n$', '')
-      show_diff(path, vim.split(text, '\n', { plain = true }), rev)
+      local lines = text == '' and {} or vim.split(text, '\n', { plain = true })
+      base_cache[key] = lines
+      cb(lines, rev)
     end))
+end
+
+local MAX_PREVIEW_SIZE = 2 * 1024 * 1024
+
+-- Working copy lines: the loaded buffer (so unsaved edits count), else the
+-- file on disk; a missing file (removed / lost) is empty. Returns nil and
+-- a reason for binary or huge files.
+local function working_lines(path)
+  local buf = vim.fn.bufnr(path)
+  if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  local st = vim.uv.fs_stat(path)
+  if not st then return {} end
+  if st.size > MAX_PREVIEW_SIZE then return nil, 'file too large to diff' end
+  local f = io.open(path, 'rb')
+  if not f then return nil, 'cannot read file' end
+  local data = f:read('*a')
+  f:close()
+  if data:find('\0', 1, true) then return nil, 'binary file' end
+  data = data:gsub('\n$', '')
+  return data == '' and {} or vim.split(data, '\n', { plain = true })
+end
+
+-- Unified diff of path against its base revision, as lines: cb(lines).
+-- Computed locally (vim.diff); only the base revision is fetched.
+function M.diff_lines(path, cb)
+  path = norm(path)
+  if not is_cvs_dir(vim.fs.dirname(path)) then
+    return cb({ 'not in a CVS directory' })
+  end
+  fetch_base(path, false, function(base, label, err)
+    if not base then return cb({ err }) end
+    local cur, why = working_lines(path)
+    if not cur then return cb({ why }) end
+    local function text(lines)
+      return #lines > 0 and table.concat(lines, '\n') .. '\n' or ''
+    end
+    local d = vim.diff(text(base), text(cur), { result_type = 'unified', ctxlen = 3 })
+    if d == '' then return cb({ 'no changes against ' .. label }) end
+    local name = vim.fs.basename(path)
+    local out = { '--- ' .. name .. '@' .. label, '+++ ' .. name .. ' (working copy)' }
+    vim.list_extend(out, vim.split(d:gsub('\n$', ''), '\n', { plain = true }))
+    cb(out)
+  end)
+end
+
+-- Diff a file against the CVS revision it was checked out from, side by
+-- side in a new tab.
+function M.diff(path)
+  path = norm(path)
+  if not is_cvs_dir(vim.fs.dirname(path)) then
+    vim.notify('[cvs-status] not in a CVS directory: ' .. path,
+      vim.log.levels.WARN)
+    return
+  end
+  fetch_base(path, true, function(base, label, err)
+    if not base then
+      return vim.notify('[cvs-status] ' .. err, vim.log.levels.ERROR)
+    end
+    show_diff(path, base, label)
+  end)
 end
 
 function M.get(path)

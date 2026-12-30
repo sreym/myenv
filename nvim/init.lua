@@ -12,6 +12,22 @@ vim.o.mouse = "a"
 vim.opt.clipboard = "unnamedplus"
 vim.g.clipboard = 'osc52'       -- Enable global clipbaord between ssh sessions
 
+-- no netrw: `nvim <dir>` gives an empty editor in that directory instead of
+-- a file listing (neo-tree is the file browser, <leader>e)
+vim.g.loaded_netrw = 1
+vim.g.loaded_netrwPlugin = 1
+vim.api.nvim_create_autocmd('VimEnter', {
+  callback = function()
+    local dir = vim.fn.argv(0)
+    if vim.fn.argc() ~= 1 or vim.fn.isdirectory(dir) == 0 then return end
+    local dir_buf = vim.api.nvim_get_current_buf()
+    vim.cmd.cd(vim.fn.fnameescape(dir))
+    vim.cmd.enew()
+    pcall(vim.api.nvim_buf_delete, dir_buf, { force = true })
+    vim.cmd.argdelete('*')
+  end,
+})
+
 vim.pack.add({ 'https://github.com/vague-theme/vague.nvim' })
 vim.cmd.colorscheme('vague')
 
@@ -50,11 +66,6 @@ end
 -- CVS status column in neo-tree (see lua/cvs-status); :CvsStatus rescans
 require('cvs-status').setup({})
 
--- one sidebar for all tabs: opens/closes everywhere, same view and
--- expanded folders in every tab (see lua/neotree-shared)
-local neotree_shared = require('neotree-shared')
-neotree_shared.setup()
-
 local neotree_events = {
   {
     -- scan the shown tree once per root; later rescans come from
@@ -67,7 +78,6 @@ local neotree_events = {
     end,
   },
 }
-vim.list_extend(neotree_events, neotree_shared.event_handlers)
 
 require('neo-tree').setup({
   -- cvs_status: tree of only the CVS-changed files (lua/cvs-status/neotree.lua)
@@ -89,6 +99,9 @@ require('neo-tree').setup({
   },
   event_handlers = neotree_events,
   filesystem = {
+    -- `nvim .` opens an empty editor, not neo-tree (see the VimEnter
+    -- autocmd below); <leader>e opens it when wanted
+    hijack_netrw_behavior = 'disabled',
     components = {
       -- CVS status where there is one, else neo-tree's git status; the
       -- file name takes its colour from this component too
@@ -106,8 +119,7 @@ require('neo-tree').setup({
     },
   },
 })
-vim.keymap.set('n', '<leader>e', neotree_shared.toggle,
-  { silent = true, desc = 'Neo-tree: toggle in all tabs' })
+vim.keymap.set('n', '<leader>e', ':Neotree toggle<CR>', { silent = true })
 
 -- neo-tree's divider: thin line like the other window separators, not
 -- neo-tree's default solid block (fg == bg). Both fg and bg must be set,
@@ -142,7 +154,7 @@ vim.keymap.set('n', '<leader>l', function()
     local buf = vim.api.nvim_win_get_buf(win)
     if vim.bo[buf].filetype == 'neo-tree'
       and vim.b[buf].neo_tree_source == 'cvs_log' then
-      return neotree_shared.toggle()
+      return vim.cmd('Neotree close')
     end
   end
   vim.cmd('Neotree show cvs_log')
@@ -155,10 +167,33 @@ vim.keymap.set('n', '<leader>u', ':CvsZonLink<CR>', { silent = true })
 vim.o.showmode = false      -- lualine shows mode already
 vim.o.cmdheight = 0         -- hide command line when not in use
 vim.pack.add({ 'https://github.com/nvim-lualine/lualine.nvim' })
+-- 'auto' theme, but with the current window's statusline easy to spot:
+-- by default its middle part (section c) has the same colours as in other
+-- windows. Active: brighter background (Visual's); inactive: dim text
+local function lualine_theme()
+  local theme = vim.deepcopy(require('lualine.themes.auto'))
+  local function color(group, key)
+    return vim.api.nvim_get_hl(0, { name = group, link = false })[key]
+  end
+  local function hex(n) return n and string.format('#%06x', n) end
+  local active_bg = hex(color('Visual', 'bg'))
+  local active_fg = hex(color('Normal', 'fg'))
+  local dim_fg = hex(color('StatusLineNC', 'fg'))
+  for mode, sections in pairs(theme) do
+    if mode == 'inactive' then
+      for _, s in pairs(sections) do s.fg = dim_fg or s.fg end
+    elseif sections.c then
+      sections.c.bg = active_bg or sections.c.bg
+      sections.c.fg = active_fg or sections.c.fg
+    end
+  end
+  return theme
+end
+
 require('lualine').setup {
   options = {
     icons_enabled = true,
-    theme = 'auto',
+    theme = lualine_theme(),
     component_separators = { left = '', right = ''},
     section_separators = { left = '', right = ''},
     disabled_filetypes = {
@@ -265,6 +300,28 @@ vim.keymap.set('n', '<leader>co', '<cmd>VtsExec organize_imports<cr>',
 vim.keymap.set('n', '<leader>cR', '<cmd>VtsExec rename_file<cr>',
   { desc = 'Rename file and update imports' })
 
+-- Window picker: big letter over each window, press it to pick. neo-tree's
+-- `w` (open with window picker) uses it too
+vim.pack.add({
+  { src = 'https://github.com/s1n7ax/nvim-window-picker', version = vim.version.range('2') },
+})
+require('window-picker').setup({
+  -- floating letters: statusline hints would fight lualine / cmdheight=0
+  hint = 'floating-big-letter',
+  filter_rules = {
+    include_current_win = false,
+    autoselect_one = true,
+    bo = {
+      filetype = { 'neo-tree', 'neo-tree-popup', 'notify', 'snacks_notif' },
+      buftype = { 'terminal', 'quickfix' },
+    },
+  },
+})
+vim.keymap.set('n', '<leader>w', function()
+  local win = require('window-picker').pick_window()
+  if win then vim.api.nvim_set_current_win(win) end
+end, { desc = 'Pick a window and jump to it' })
+
 -- Copilot
 vim.pack.add({ 'https://github.com/github/copilot.vim' })
 
@@ -276,7 +333,14 @@ vim.pack.add({
   "https://github.com/folke/snacks.nvim",
 })
 
-require("claudecode").setup()
+require("claudecode").setup({
+  terminal = {
+    -- entering Claude's window stays in Normal mode (Ctrl+w w, scrolling
+    -- work); press i to type. Default true switched to terminal mode on
+    -- every focus, so leaving needed <C-\><C-n>
+    auto_insert = false,
+  },
+})
 
 vim.keymap.set("n", "<leader>ac", "<cmd>ClaudeCode<cr>", { desc = "Toggle Claude Code" })
 vim.keymap.set("n", "<leader>af", "<cmd>ClaudeCodeFocus<cr>", { desc = "Focus Claude Code" })

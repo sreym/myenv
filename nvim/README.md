@@ -13,6 +13,7 @@ npm install -g @vtsls/language-server
 ## Contents
 
 - [General](#general)
+- [Tabs](#tabs)
 - [Neo-tree sidebar](#neo-tree-sidebar)
   - [Files view](#files-view)
   - [Tabs & Buffers view](#tabs--buffers-view)
@@ -33,19 +34,43 @@ npm install -g @vtsls/language-server
 | Clipboard | system clipboard, works over SSH (OSC 52) |
 | Column guide | thin dotted line at column 81 |
 | Indent | 4 spaces |
+| `nvim <dir>` / `nvim .` | Empty editor with `<dir>` as the working directory (no neo-tree, no netrw listing); `<leader>e` opens neo-tree |
+
+## Tabs
+
+No custom tab mappings; these are Neovim's built-in keys and commands.
+
+| Key / command | Action |
+|---|---|
+| `gt` / `gT` | Next / previous tab |
+| `{N}gt` | Go to tab N (e.g. `3gt`) |
+| `g<Tab>` | Go to the last used tab |
+| `<C-PageDown>` / `<C-PageUp>` | Next / previous tab |
+| Click on a tab | Go to that tab (mouse is on) |
+| `<C-w>T` | Move the current window to a new tab |
+| `<C-w>gf` | Open the file under the cursor in a new tab |
+| `:tabnew [file]` | Open a new tab (with a file) |
+| `:tabclose` / `:tabonly` | Close this tab / close all other tabs |
+| `:tabmove N` / `:tabmove +1` / `:tabmove -1` | Move the tab to position N / right / left |
+| `:tab split` | Open the current buffer in a new tab |
+
+Also opening things in a new tab:
+
+- neo-tree Files view: `t` opens the file under the cursor in a new tab
+- neo-tree [Log view](#log-view): `t` opens the revision in a new tab
+- neo-tree [Tabs & Buffers view](#tabs--buffers-view): lists all tabs; `<cr>`
+  goes to a tab / window, `d` closes it
 
 ## Neo-tree sidebar
 
-One sidebar for all tabs: opening it in one tab opens it in every tab,
-closing it (`<leader>e` or `q`) closes it everywhere. Entering a tab shows the
-same view, width and expanded folders as the last one.
+Each tab has its own sidebar, opened and closed separately.
 
 | Key | Action |
 |---|---|
-| `<leader>e` | Toggle the sidebar in all tabs |
+| `<leader>e` | Toggle the sidebar in this tab |
 | `<` / `>` | Previous / next view: **Files → Tabs & Buffers → CVS → Log** |
 | `?` | Show all keys of the current view |
-| `q` | Close the sidebar (in all tabs) |
+| `q` | Close the sidebar |
 | `R` | Refresh |
 
 ### Files view
@@ -58,6 +83,7 @@ out of the `/` and `#` finders.
 |---|---|
 | `<cr>` / double-click | Open file / expand folder |
 | `s` / `S` / `t` | Open in vertical split / horizontal split / new tab |
+| `w` | Open in a window you pick (big letter over each window) |
 | `P` | Preview (toggle) |
 | `C` / `z` | Close folder / close all folders |
 | `<bs>` / `.` | Go up a directory / make the folder under the cursor the root |
@@ -94,7 +120,10 @@ Only the files `cvsu` reports as changed, with their folders expanded.
 | Key | Action |
 |---|---|
 | `<cr>` | Open the file |
-| `d` | Diff against the CVS base revision (see `:CvsDiff`) |
+| `d` | Toggle the diff preview: a float beside the tree with the unified diff of the file under the cursor against its CVS base revision (unsaved edits included); follows the cursor, closes when you leave the tree |
+| `<C-f>` / `<C-b>` | Scroll the diff preview down / up |
+| `<esc>` | Close the diff preview |
+| `D` | Full side-by-side diff in the editor window (see `:CvsDiff`) |
 | `R` | Rescan |
 
 ### Log view
@@ -136,7 +165,7 @@ below it.
 |---|---|
 | `<leader>l` | Toggle the neo-tree [Log view](#log-view) for the current file |
 | `<leader>u` / `:CvsZonLink` | Print the cvsweb URL of the current file and line |
-| `:CvsDiff [file]` | New tab: base revision (left, read-only) vs working file (right) in diff mode; `q` in the left window closes the tab |
+| `:CvsDiff [file]` | In the current tab: working file in the editor window, base revision (read-only) in a split to its left, both in diff mode |
 | `:CvsStatus [dir]` | Rescan CVS status now (e.g. after `cvs ci` / `cvs up` elsewhere) |
 | `:CvsAnnotateToggle` | Show / hide the revision, author and date of the current line in the statusline |
 | `:CvsAnnotateRefresh` / `:CvsAnnotateClear` | Re-fetch annotations for this file / clear the annotation cache |
@@ -184,6 +213,16 @@ the neo-tree finders.
 | `s` + 2 chars | Jump to a location in the window (normal, visual, operator-pending) |
 | `S` + 2 chars | Jump to a location in another window |
 
+[nvim-window-picker](https://github.com/s1n7ax/nvim-window-picker): a big
+letter appears over each window; press it to pick (`<esc>` cancels). With
+only one other window it is picked without asking. neo-tree, terminal and
+quickfix windows are skipped.
+
+| Key | Action |
+|---|---|
+| `<leader>w` | Pick a window and jump to it |
+| `w` in neo-tree Files view | Open the file in the window you pick |
+
 ## AI
 
 | Key | Action |
@@ -204,4 +243,3 @@ the neo-tree finders.
 | `lua/cvs-zon-link` | cvsweb link for the current line |
 | `lua/cvs-status` | `cvsu` status for neo-tree, the CVS view (`neotree.lua`), `:CvsDiff` |
 | `lua/neotree-tabs` | Tabs & Buffers view for neo-tree |
-| `lua/neotree-shared` | One neo-tree sidebar for all tabs |

@@ -33,7 +33,94 @@ vim.pack.add({
   'https://github.com/nvim-tree/nvim-web-devicons',
 })
 
-vim.keymap.set('n', '<leader>e', ':Neotree toggle<CR>', { silent = true })
+-- paths to hide from finders, shared by neo-tree and snacks (gitignore
+-- syntax): leading '/' anchors to the search root, trailing '/' matches
+-- directories only
+local finder_exclude = {
+  '/build.*/', -- build.* dirs at the project root
+  'CVS/',      -- CVS dirs at any depth
+  '#*',        -- emacs autosave files (#Jakefile.js#) at any depth
+}
+
+local fd_exclude_args = {}
+for _, e in ipairs(finder_exclude) do
+  vim.list_extend(fd_exclude_args, { '--exclude', e })
+end
+
+-- CVS status column in neo-tree (see lua/cvs-status); :CvsStatus rescans
+require('cvs-status').setup({})
+
+-- one sidebar for all tabs: opens/closes everywhere, same view and
+-- expanded folders in every tab (see lua/neotree-shared)
+local neotree_shared = require('neotree-shared')
+neotree_shared.setup()
+
+local neotree_events = {
+  {
+    -- scan the shown tree once per root; later rescans come from
+    -- :write, focus and :CvsStatus
+    event = 'after_render',
+    handler = function(state)
+      if state.name == 'filesystem' and state.path then
+        require('cvs-status').ensure(state.path)
+      end
+    end,
+  },
+}
+vim.list_extend(neotree_events, neotree_shared.event_handlers)
+
+require('neo-tree').setup({
+  -- cvs_status: tree of only the CVS-changed files (lua/cvs-status/neotree.lua)
+  -- tabs: tab pages with their windows, plus buffers (lua/neotree-tabs)
+  -- cvs_log: cvs log of the file in the editor (lua/cvs-log/neotree.lua)
+  sources = {
+    'filesystem', 'buffers', 'git_status', 'cvs-status.neotree', 'neotree-tabs',
+    'cvs-log.neotree',
+  },
+  -- views that < and > cycle through: CVS instead of Git, tabs + buffers
+  -- in one view instead of neo-tree's buffers view, and the CVS log
+  source_selector = {
+    sources = {
+      { source = 'filesystem' },
+      { source = 'tabs' },
+      { source = 'cvs_status' },
+      { source = 'cvs_log' },
+    },
+  },
+  event_handlers = neotree_events,
+  filesystem = {
+    components = {
+      -- CVS status where there is one, else neo-tree's git status; the
+      -- file name takes its colour from this component too
+      git_status = function(config, node, state)
+        local cvs = require('cvs-status').component(config, node, state)
+        if cvs.text then return cvs end
+        return require('neo-tree.sources.common.components')
+          .git_status(config, node, state)
+      end,
+    },
+    -- keep excluded dirs out of the fuzzy finder (/, #) results
+    find_args = {
+      fd = fd_exclude_args,
+      fdfind = fd_exclude_args,
+    },
+  },
+})
+vim.keymap.set('n', '<leader>e', neotree_shared.toggle,
+  { silent = true, desc = 'Neo-tree: toggle in all tabs' })
+
+-- neo-tree's divider: thin line like the other window separators, not
+-- neo-tree's default solid block (fg == bg). Both fg and bg must be set,
+-- else neo-tree replaces the group with its own
+local function neotree_separator()
+  local sep = vim.api.nvim_get_hl(0, { name = 'WinSeparator', link = false })
+  local normal = vim.api.nvim_get_hl(0, { name = 'Normal', link = false })
+  for _, g in ipairs({ 'NeoTreeWinSeparator', 'NeoTreeVertSplit' }) do
+    vim.api.nvim_set_hl(0, g, { fg = sep.fg, bg = normal.bg })
+  end
+end
+neotree_separator()
+vim.api.nvim_create_autocmd('ColorScheme', { callback = neotree_separator })
 
 vim.api.nvim_create_autocmd('VimEnter', {
   callback = function()
@@ -47,8 +134,19 @@ require('cvs-annotate').setup({
   cache_ttl   = 300,   -- 5 minutes
 })
 
-require('cvs-log').setup({ width = 60 })
-vim.keymap.set('n', '<leader>l', ':CvsLog<CR>', { silent = true })
+-- CVS log only as the neo-tree Log view (lua/cvs-log/neotree.lua), no panel
+require('cvs-log').setup({ panel = false })
+-- toggle the Log view: close the sidebar if it shows the log, else show it
+vim.keymap.set('n', '<leader>l', function()
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[buf].filetype == 'neo-tree'
+      and vim.b[buf].neo_tree_source == 'cvs_log' then
+      return neotree_shared.toggle()
+    end
+  end
+  vim.cmd('Neotree show cvs_log')
+end, { silent = true, desc = 'Neo-tree: toggle CVS log view' })
 
 require('cvs-zon-link').setup({})
 vim.keymap.set('n', '<leader>u', ':CvsZonLink<CR>', { silent = true })
@@ -119,11 +217,84 @@ require('lualine').setup {
 }
 
 vim.pack.add({ 'https://github.com/lukas-reineke/virt-column.nvim' })
+-- thin dotted guide, dimmer than NonText (#606079) but above bg (#141415)
+vim.api.nvim_set_hl(0, 'VirtColumn', { fg = '#3c3c4a' })
 require('virt-column').setup({
-   char = '┃' ,
+   char = '┊',
+   highlight = 'VirtColumn',
    virtcolumn = '+1,80'
 })
 
+-- JS/TS LSP (vtsls): rename, extract, move-to-file, organize imports.
+-- Built-in 0.12 keys: grn rename, gra code action/refactor (also on a
+-- visual selection), grr references, gri implementation, K hover
+vim.pack.add({
+  'https://github.com/neovim/nvim-lspconfig', -- ships lsp/vtsls.lua
+  'https://github.com/yioneko/nvim-vtsls',    -- :VtsExec, :VtsRename
+})
+
+-- npm -g may install into a nave node dir that is not on PATH
+local vtsls_bin = vim.fn.exepath('vtsls')
+if vtsls_bin == '' then
+  local found = vim.fn.glob('/var/lib/nave/global/*/bin/vtsls', false, true)
+  vtsls_bin = found[#found] or 'vtsls'
+end
+
+vim.lsp.config('vtsls', {
+  cmd = { vtsls_bin, '--stdio' },
+  -- a jsconfig/tsconfig marks the project; else lockfile/.git; else cwd
+  -- (CVS trees like zon1 have neither, so open nvim from the tree root)
+  root_dir = function(bufnr, on_dir)
+    on_dir(vim.fs.root(bufnr, { 'jsconfig.json', 'tsconfig.json' })
+      or vim.fs.root(bufnr, { 'package-lock.json', 'yarn.lock', '.git' })
+      or vim.fn.getcwd())
+  end,
+  settings = {
+    vtsls = { enableMoveToFileCodeAction = true },
+    javascript = { updateImportsOnFileMove = { enabled = 'always' } },
+    typescript = { updateImportsOnFileMove = { enabled = 'always' } },
+  },
+})
+vim.lsp.enable('vtsls')
+
+-- start renaming the new symbol right after "extract function/constant"
+require('vtsls').config({ refactor_auto_rename = true })
+
+vim.keymap.set('n', '<leader>co', '<cmd>VtsExec organize_imports<cr>',
+  { desc = 'Organize imports' })
+vim.keymap.set('n', '<leader>cR', '<cmd>VtsExec rename_file<cr>',
+  { desc = 'Rename file and update imports' })
+
 -- Copilot
 vim.pack.add({ 'https://github.com/github/copilot.vim' })
+
+-- ClaudeCode
+
+vim.pack.add({
+  "https://github.com/coder/claudecode.nvim",
+  -- Optional: uncomment if you want the snacks.nvim terminal UI instead of native splits
+  "https://github.com/folke/snacks.nvim",
+})
+
+require("claudecode").setup()
+
+vim.keymap.set("n", "<leader>ac", "<cmd>ClaudeCode<cr>", { desc = "Toggle Claude Code" })
+vim.keymap.set("n", "<leader>af", "<cmd>ClaudeCodeFocus<cr>", { desc = "Focus Claude Code" })
+vim.keymap.set("v", "<leader>as", "<cmd>ClaudeCodeSend<cr>", { desc = "Send selection to Claude" })
+
+-- Snacks
+
+require("snacks").setup({
+  picker = {
+    enabled = true,
+    sources = {
+      files = { exclude = finder_exclude },
+      grep = { exclude = finder_exclude },
+    },
+  },
+})
+
+vim.keymap.set("n", "<leader>sg", function() Snacks.picker.grep() end, { desc = "Grep across files" })
+vim.keymap.set("n", "<leader>sf", function() Snacks.picker.files() end, { desc = "Find files" })
+
 

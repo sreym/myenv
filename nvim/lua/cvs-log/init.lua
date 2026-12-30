@@ -38,6 +38,9 @@ vim.api.nvim_create_autocmd("TabClosed", {
 
 M.config = {
     width = 60,
+    -- false: no panel and no :CvsLog* commands, only the public API (used
+    -- by the neo-tree view in cvs-log/neotree.lua)
+    panel = true,
 }
 
 local SEP = string.rep("-", 60)
@@ -131,18 +134,24 @@ local function get_revision_under_cursor(st)
     return st.revisions[idx]
 end
 
+-- Put the live buffer back into the window of a revision view opened with
+-- show_revision_in_win() and drop the revision buffer.
+local function restore_revision(o)
+    if vim.api.nvim_win_is_valid(o.win) and vim.api.nvim_buf_is_valid(o.live_buf) then
+        vim.api.nvim_win_set_buf(o.win, o.live_buf)
+    end
+    if vim.api.nvim_buf_is_valid(o.buf) then
+        vim.api.nvim_buf_delete(o.buf, { force = true })
+    end
+end
+
 -- Close the currently open historic-revision buffer (if any) and restore
 -- its window to the live buffer. Safe to call when nothing is open.
 local function close_open_revision(st)
     local o = st.open_revision
     if not o then return end
     st.open_revision = nil
-    if vim.api.nvim_win_is_valid(o.win) then
-        vim.api.nvim_win_set_buf(o.win, o.live_buf)
-    end
-    if vim.api.nvim_buf_is_valid(o.buf) then
-        vim.api.nvim_buf_delete(o.buf, { force = true })
-    end
+    restore_revision(o)
     if st.win and vim.api.nvim_win_is_valid(st.win) then
         vim.api.nvim_set_current_win(st.win)
     end
@@ -186,7 +195,8 @@ end
 -- Fill a scratch buffer with revision content and mark it read-only.
 local function fill_readonly_revision_buf(buf, filepath, rev, output)
     local fname = vim.fn.fnamemodify(filepath, ":t")
-    vim.api.nvim_buf_set_name(buf, fname .. "@" .. rev.revision)
+    -- fails if this revision is already open elsewhere; keep it unnamed then
+    pcall(vim.api.nvim_buf_set_name, buf, fname .. "@" .. rev.revision)
     vim.api.nvim_set_option_value("buftype",   "nofile", { buf = buf })
     vim.api.nvim_set_option_value("bufhidden", "wipe",   { buf = buf })
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(output, "\n", { plain = true }))
@@ -206,6 +216,112 @@ local function fill_readonly_revision_buf(buf, filepath, rev, output)
     vim.b[buf].cvs_log_source_rev  = rev.revision
 end
 
+-- Show revision content read-only in `win`, in place of its buffer.
+-- Returns { win, buf, live_buf } for restore_revision(). If `win` already
+-- shows a revision, the live buffer behind that one is kept.
+local function show_revision_in_win(win, filepath, rev, output)
+    local live_buf = vim.api.nvim_win_get_buf(win)
+    live_buf = vim.b[live_buf].cvs_log_live_buf or live_buf
+    local buf = vim.api.nvim_create_buf(true, false)
+    fill_readonly_revision_buf(buf, filepath, rev, output)
+    vim.b[buf].cvs_log_live_buf = live_buf
+    vim.api.nvim_win_set_buf(win, buf)
+    vim.api.nvim_set_current_win(win)
+    return { win = win, buf = buf, live_buf = live_buf }
+end
+
+-- Public API, usable without the panel (e.g. from the neo-tree view) ------
+
+-- Fetch and parse `cvs log` of filepath; cb(revisions) or cb(nil, err).
+function M.fetch_log(filepath, cb)
+    vim.system({ "cvs", "log", vim.fn.fnamemodify(filepath, ":t") },
+        { cwd = vim.fn.fnamemodify(filepath, ":h"), text = true },
+        vim.schedule_wrap(function(res)
+            if res.code ~= 0 then return cb(nil, vim.trim(res.stderr or "")) end
+            cb(parse_cvs_log(res.stdout or ""))
+        end))
+end
+
+-- Revision of filepath recorded in CVS/Entries (what is checked out)
+function M.working_revision(filepath)
+    local ok, lines = pcall(vim.fn.readfile,
+        vim.fn.fnamemodify(filepath, ":h") .. "/CVS/Entries")
+    local name = vim.fn.fnamemodify(filepath, ":t")
+    for _, line in ipairs(ok and lines or {}) do
+        local n, r = line:match("^/([^/]*)/([^/]*)/")
+        if n == name then return r end
+    end
+end
+
+-- The real file behind buf: itself, or the file a revision buffer was
+-- fetched from. Also returns that buffer's revision, if any.
+function M.source_file(buf)
+    buf = buf or 0
+    local source = vim.b[buf].cvs_log_source_file
+    if source and source ~= "" then return source, vim.b[buf].cvs_log_source_rev end
+    return vim.api.nvim_buf_get_name(buf), nil
+end
+
+-- Open `revision` of filepath read-only in window `win`; q in it brings
+-- the live buffer back.
+function M.show_revision(filepath, revision, win)
+    local rev = { revision = revision }
+    fetch_revision_content(filepath, rev, function(output)
+        if not vim.api.nvim_win_is_valid(win) then return end
+        local o = show_revision_in_win(win, filepath, rev, output)
+        vim.keymap.set("n", "q", function() restore_revision(o) end,
+            { buffer = o.buf, silent = true })
+    end)
+end
+
+-- Open `revision` of filepath read-only in a new tab.
+function M.open_revision_in_tab(filepath, revision)
+    local rev = { revision = revision }
+    fetch_revision_content(filepath, rev, function(output)
+        vim.cmd("tabnew")
+        fill_readonly_revision_buf(vim.api.nvim_get_current_buf(), filepath, rev, output)
+    end)
+end
+
+-- Diff `revision` of filepath (read-only, new split) against the live file
+-- shown in `live_win` (it is switched to the live file if needed).
+-- before(): called once the revision is fetched, before any layout change.
+function M.diff_revision(filepath, revision, live_win, before)
+    local rev = { revision = revision }
+    fetch_revision_content(filepath, rev, function(output)
+        if before then before() end
+        if not (live_win and vim.api.nvim_win_is_valid(live_win)) then
+            live_win = vim.api.nvim_get_current_win()
+        end
+        vim.api.nvim_set_current_win(live_win)
+        if vim.api.nvim_buf_get_name(0) ~= filepath then
+            vim.cmd("edit " .. vim.fn.fnameescape(filepath))
+        end
+
+        vim.cmd("vsplit")
+        local old_win = vim.api.nvim_get_current_win()
+        local old_buf = vim.api.nvim_create_buf(false, true)
+        fill_readonly_revision_buf(old_buf, filepath, rev, output)
+        vim.api.nvim_win_set_buf(old_win, old_buf)
+
+        vim.api.nvim_win_call(old_win,  function() vim.cmd("diffthis") end)
+        vim.api.nvim_win_call(live_win, function() vim.cmd("diffthis") end)
+
+        -- Restore the live window's normal state once the historic side closes
+        vim.api.nvim_create_autocmd("WinClosed", {
+            pattern  = tostring(old_win),
+            once     = true,
+            callback = function()
+                if vim.api.nvim_win_is_valid(live_win) then
+                    vim.api.nvim_win_call(live_win, function() vim.cmd("diffoff") end)
+                end
+            end,
+        })
+    end)
+end
+
+-- Panel actions --------------------------------------------------------
+
 local function open_revision_readonly()
     local tabid = vim.api.nvim_get_current_tabpage()
     local st    = get_state(tabid)
@@ -218,14 +334,9 @@ local function open_revision_readonly()
         close_open_revision(st)
 
         vim.cmd("wincmd p")
-        local target_win = vim.api.nvim_get_current_win()
-        local live_buf   = vim.api.nvim_get_current_buf()
-
-        vim.cmd("enew")
-        local buf = vim.api.nvim_get_current_buf()
-        fill_readonly_revision_buf(buf, filepath, rev, output)
-
-        st.open_revision = { win = target_win, buf = buf, live_buf = live_buf }
+        local o = show_revision_in_win(vim.api.nvim_get_current_win(), filepath, rev, output)
+        local buf = o.buf
+        st.open_revision = o
 
         -- 'q' returns to the live buffer (also works from the log panel)
         vim.keymap.set("n", "q", function() close_open_revision(get_state(tabid)) end,
@@ -250,90 +361,17 @@ local function open_revision_in_tab()
     local st  = get_state()
     local rev = get_revision_under_cursor(st)
     if not rev or not st.filepath then return end
-    local filepath = st.filepath
-
-    fetch_revision_content(filepath, rev, function(output)
-        vim.cmd("tabnew")
-        local buf = vim.api.nvim_get_current_buf()
-        fill_readonly_revision_buf(buf, filepath, rev, output)
-    end)
+    M.open_revision_in_tab(st.filepath, rev.revision)
 end
 
 local function show_diff_with_current()
-    local tabid = vim.api.nvim_get_current_tabpage()
-    local st    = get_state(tabid)
-    local rev   = get_revision_under_cursor(st)
+    local st  = get_state()
+    local rev = get_revision_under_cursor(st)
     if not rev or not st.filepath then return end
-
-    local filepath = st.filepath
-    local dir      = vim.fn.fnamemodify(filepath, ":h")
-    local fname    = vim.fn.fnamemodify(filepath, ":t")
-
-    local stdout, stderr = vim.loop.new_pipe(false), vim.loop.new_pipe(false)
-    local output, err_out = "", ""
-
-    local handle
-    handle = vim.loop.spawn("cvs", {
-        args  = { "update", "-p", "-r", rev.revision, fname },
-        stdio = { nil, stdout, stderr },
-        cwd   = dir,
-    }, function(code, _signal)
-        stdout:close()
-        stderr:close()
-        handle:close()
-
-        vim.schedule(function()
-            if code ~= 0 then
-                vim.notify("[cvs-log] Failed to fetch revision " .. rev.revision .. ":\n" .. err_out,
-                    vim.log.levels.ERROR)
-                return
-            end
-
-            -- Close the log panel and do the comparison in the current tab:
-            -- the live file keeps its own buffer/window (untouched, only
-            -- entering diff mode); the historic revision gets a brand-new
-            -- read-only buffer in a new split.
-            M.close()
-            local live_win = vim.api.nvim_get_current_win()
-
-            vim.cmd("vsplit")
-            local old_win = vim.api.nvim_get_current_win()
-            local old_buf = vim.api.nvim_create_buf(false, true)
-            vim.api.nvim_buf_set_name(old_buf, fname .. "@" .. rev.revision)
-            vim.api.nvim_buf_set_lines(old_buf, 0, -1, false, vim.split(output, "\n", { plain = true }))
-
-            local ft = vim.filetype.match({ filename = filepath })
-            if ft then
-                vim.api.nvim_set_option_value("filetype", ft, { buf = old_buf })
-            end
-            vim.api.nvim_set_option_value("buftype",   "nofile", { buf = old_buf })
-            vim.api.nvim_set_option_value("bufhidden", "wipe",   { buf = old_buf })
-
-            vim.api.nvim_win_set_buf(old_win, old_buf)
-
-            vim.api.nvim_set_option_value("modifiable", false, { buf = old_buf })
-            vim.api.nvim_set_option_value("readonly",   true,  { buf = old_buf })
-
-            vim.api.nvim_win_call(old_win,  function() vim.cmd("diffthis") end)
-            vim.api.nvim_win_call(live_win, function() vim.cmd("diffthis") end)
-
-            -- Restore the live window's normal state once the historic side closes
-            vim.api.nvim_create_autocmd("WinClosed", {
-                pattern  = tostring(old_win),
-                once     = true,
-                callback = function()
-                    if vim.api.nvim_win_is_valid(live_win) then
-                        vim.api.nvim_win_call(live_win, function() vim.cmd("diffoff") end)
-                    end
-                end,
-            })
-        end)
-    end)
-
-    vim.loop.read_start(stdout, function(err, data) if not err and data then output  = output  .. data end end)
-    vim.loop.read_start(stderr, function(err, data) if not err and data then err_out = err_out .. data end end)
-
-    vim.notify("[cvs-log] Diffing against revision " .. rev.revision .. "…", vim.log.levels.INFO)
+    -- the window the log was opened from holds the live file
+    local live_win = vim.fn.win_getid(vim.fn.winnr("#"))
+    -- close the log panel, then compare in the current tab
+    M.diff_revision(st.filepath, rev.revision, live_win, M.close)
 end
 
 local HELP_LINES = {
@@ -555,6 +593,7 @@ end
 
 function M.setup(opts)
     M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+    if not M.config.panel then return end
 
     vim.api.nvim_create_user_command("CvsLog",        M.toggle,  {})
     vim.api.nvim_create_user_command("CvsLogOpen",    M.open,    {})

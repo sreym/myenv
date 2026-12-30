@@ -109,15 +109,16 @@ local function run_cvs_annotate(filepath)
         loading[filepath] = nil
 
         vim.schedule(function()
-            if code == 0 then
-                cache[filepath] = {
-                    data  = parse_cvs_annotate(output),
-                    mtime = mtime,
-                    time  = os.time(),
-                }
-                -- Force statusline refresh
-                vim.cmd("redrawstatus")
-            end
+            -- On failure cache an empty result too: otherwise every
+            -- statusline redraw would spawn `cvs annotate` again and show
+            -- "loading…" forever. Retried after cache_ttl / on save.
+            cache[filepath] = {
+                data  = code == 0 and parse_cvs_annotate(output) or {},
+                mtime = mtime,
+                time  = os.time(),
+            }
+            -- Force statusline refresh
+            vim.cmd("redrawstatus")
         end)
     end)
 
@@ -128,6 +129,45 @@ local function run_cvs_annotate(filepath)
     end)
     -- Drain stderr silently
     vim.loop.read_start(stderr, function(_, _) end)
+end
+
+-- Revisions from CVS/Entries (+ pending CVS/Entries.Log) per directory,
+-- re-read only when either file changes: { [dir] = { key, revs } }
+local entries_cache = {}
+
+local function stat_key(path)
+    local st = vim.loop.fs_stat(path)
+    return st and (st.mtime.sec .. "." .. st.mtime.nsec .. ":" .. st.size) or "-"
+end
+
+local function read_entries(dir)
+    local key = stat_key(dir .. "/CVS/Entries") .. "|"
+        .. stat_key(dir .. "/CVS/Entries.Log")
+    local c = entries_cache[dir]
+    if c and c.key == key then return c.revs end
+    local revs = {}
+    local ok, lines = pcall(vim.fn.readfile, dir .. "/CVS/Entries")
+    for _, line in ipairs(ok and lines or {}) do
+        local name, rev = line:match("^/([^/]*)/([^/]*)/")
+        if name then revs[name] = rev end
+    end
+    -- Entries.Log: "A /name/rev/..." adds, "R /name/..." removes
+    ok, lines = pcall(vim.fn.readfile, dir .. "/CVS/Entries.Log")
+    for _, line in ipairs(ok and lines or {}) do
+        local op, name, rev = line:match("^([AR]) /([^/]*)/([^/]*)/")
+        if op == "A" then revs[name] = rev
+        elseif op == "R" then revs[name] = nil end
+    end
+    entries_cache[dir] = { key = key, revs = revs }
+    return revs
+end
+
+-- true if CVS has no committed revision of the file: not listed in
+-- CVS/Entries, or `cvs add`ed but not committed yet (revision 0)
+local function is_new_file(filepath)
+    local revs = read_entries(vim.fn.fnamemodify(filepath, ":h"))
+    local rev = revs[vim.fn.fnamemodify(filepath, ":t")]
+    return rev == nil or rev == "0"
 end
 
 local function is_cache_valid(filepath)
@@ -157,6 +197,9 @@ function M.get_current_line_annotation()
     -- Only work on files tracked by CVS (check for CVS/Entries)
     local cvs_dir = vim.fn.fnamemodify(filepath, ":h") .. "/CVS"
     if vim.fn.isdirectory(cvs_dir) == 0 then return "" end
+
+    -- Nothing to annotate yet; don't run `cvs annotate` (it would fail)
+    if is_new_file(filepath) then return " <new file>" end
 
     -- Attach line-change tracking so the cache stays in sync with edits
     attach_buf(vim.api.nvim_get_current_buf())
@@ -203,7 +246,10 @@ function M.setup(opts)
             local fp = vim.api.nvim_buf_get_name(0)
             cache[fp] = nil
             loading[fp] = nil
-            run_cvs_annotate(fp)
+            local dir = vim.fn.fnamemodify(fp, ":h")
+            if vim.fn.isdirectory(dir .. "/CVS") ~= 0 and not is_new_file(fp) then
+                run_cvs_annotate(fp)
+            end
         end,
     })
 
